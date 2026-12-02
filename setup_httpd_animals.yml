@@ -1,0 +1,107 @@
+---
+# Download the static content using the local machine.
+# This allows using target hosts without internet access.
+- name: Download the latest static content release
+  hosts: localhost
+  gather_facts: false
+  vars:
+    animal: cow
+  tasks:
+    - name: Get latest static content release
+      uri:
+        url: https://api.github.com/repos/cicd-tutorials/animals/releases/latest
+      delegate_to: localhost
+      register: release
+    - name: Create a temporary directory for downloading static content
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: .httpd-animals-{{ animal }}
+      register: tempdir
+    - name: Download the static content to a temp directory
+      get_url:
+        url: https://github.com/cicd-tutorials/animals/releases/download/{{ release.json.tag_name }}/animals-{{ animal }}.tar.gz
+        dest: "{{ tempdir.path }}/animals-{{ animal }}.tar.gz"
+- name: Deploy the animal themed debug page using Apache
+  hosts: all
+  become: true
+  vars:
+    animal: cow
+  tasks:
+    - name: Install dependencies
+      dnf:
+        name: "{{ item }}"
+        state: latest
+      loop:
+        - httpd
+        - tar
+        - zip
+    - name: Enable and start Apache
+      service:
+        name: httpd
+        enabled: true
+        state: started
+    - name: Ensure port 80 is open
+      firewalld:
+        service: http
+        permanent: true
+        state: enabled
+      # This task fails when firewalld is not installed.
+      # In that case, the port should be open.
+      ignore_errors: true
+      notify:
+        - Reload firewalld
+    - name: Add index.conf for rewrite and modify rules
+      copy:
+        dest: /etc/httpd/conf.d/index.conf
+        content: |
+          <IfModule !substitute_module>
+              LoadModule substitute_module modules/mod_substitute.so
+          </IfModule>
+
+          <IfModule !include_module>
+              LoadModule include_module modules/mod_include.so
+          </IfModule>
+
+          <IfModule !rewrite_module>
+              LoadModule rewrite_module modules/mod_rewrite.so
+          </IfModule>
+
+          <Directory "/var/www/html">
+              RewriteEngine On
+
+              # Serve index.txt when requesting / or /index.html with curl or wget
+              RewriteCond %{HTTP_USER_AGENT} (curl|wget) [NC]
+              RewriteRule ^(index\.html)?$ /index.txt [L]
+
+              <FilesMatch "^index\.(html|txt)$">
+                  Options +Includes
+                  AddOutputFilterByType SUBSTITUTE;INCLUDES text/html text/plain
+
+                  Substitute 's/nginx_hostname/{{ ansible_hostname }}/ni'
+                  Substitute 's/nginx_address/<!--#echo var="SERVER_ADDR" -->:<!--#echo var="SERVER_PORT" -->/ni'
+              </FilesMatch>
+          </Directory>
+      notify:
+        - Restart httpd
+    - name: Unarchive the static content
+      unarchive:
+        src: "{{ hostvars['localhost'].tempdir.path }}/animals-{{ animal }}.tar.gz"
+        dest: "/var/www/html/"
+      notify:
+        - Restart httpd
+  handlers:
+    - name: Reload firewalld
+      service:
+        name: firewalld
+        state: reloaded
+    - name: Restart httpd
+      service:
+        name: httpd
+        state: restarted
+- name: Cleanup the temporary directory
+  hosts: localhost
+  tasks:
+    - name: Remove temporary directory
+      file:
+        path: "{{ tempdir.path }}"
+        state: absent
